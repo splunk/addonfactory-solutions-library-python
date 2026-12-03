@@ -24,9 +24,10 @@ This module provides three public components:
 
 - :class:`ObservabilityService` — a high-level wrapper that wires up a
   ``MeterProvider`` and creates the two mandatory event counters required by
-  every Splunk add-on modular input.  It automatically tries to connect to the
-  Splunk Spotlight OTLP collector and falls back silently when it is not
-  reachable, so callers never have to handle observability failures themselves.
+  every Splunk add-on modular input. It configures an OTLP exporter when
+  Spotlight metrics are enabled and lets the export circuit breaker handle
+  collector connection failures, so callers never have to handle
+  observability failures themselves.
 
 - :class:`StanzaObservabilityRecorder` — a stanza-scoped recorder that wraps
   ``ObservabilityService`` with a per-process singleton cache.  Bind it to a
@@ -71,7 +72,6 @@ _Logger = Union[logging.Logger, logging.LoggerAdapter]
 _SPOTLIGHT_SIDECAR_NAME = "spotlight-collector"
 _SPOTLIGHT_SERVICE_NAME = "spotlight_telemetry"
 _SERVICE_NAMESPACE = "splunk.addon"
-_OTLP_PROBE_TIMEOUT_SECONDS = 2.0
 
 ATTR_MODINPUT_NAME = "splunk.modinput.name"
 
@@ -322,7 +322,7 @@ class ObservabilityService:
     """OpenTelemetry observability service for a Splunk modular input.
 
     Sets up a ``MeterProvider`` with two built-in event counters and,
-    when the Spotlight collector is reachable, an OTLP gRPC exporter.
+    when Spotlight metrics are enabled, an OTLP gRPC exporter.
     Initialisation failures are caught and logged at INFO so that a
     missing or misconfigured observability stack never breaks the add-on.
 
@@ -539,7 +539,9 @@ class ObservabilityService:
             )
             return None, None
 
-    def _get_ipc_broker_port(self) -> Optional[int]:
+    def _get_ipc_broker_port(
+        self, server_stanzas: Optional[dict] = None
+    ) -> Optional[int]:
         """Read the Spotlight IPC broker port from ``server.conf``.
 
         Returns the integer port number from the ``[ipc_broker]``
@@ -547,7 +549,11 @@ class ObservabilityService:
         be read.
         """
         try:
-            stanzas = get_conf_stanzas("server")
+            stanzas = (
+                server_stanzas
+                if server_stanzas is not None
+                else get_conf_stanzas("server")
+            )
             return int(stanzas["ipc_broker"]["port"])
         except Exception as error:
             self._logger.info(
@@ -556,7 +562,9 @@ class ObservabilityService:
             )
             return None
 
-    def _discover_otlp_port_via_ipc_broker(self) -> Optional[str]:
+    def _discover_otlp_port_via_ipc_broker(
+        self, server_stanzas: Optional[dict] = None
+    ) -> Optional[str]:
         """Query the Spotlight IPC broker to discover the OTLP receiver port.
 
         Makes an HTTPS request to the local IPC broker's ``/v2/discover``
@@ -565,7 +573,11 @@ class ObservabilityService:
         ``None`` if the broker is unreachable, returns an error, or reports
         ``"success": false``.
         """
-        ipc_broker_port = self._get_ipc_broker_port()
+        ipc_broker_port = (
+            self._get_ipc_broker_port()
+            if server_stanzas is None
+            else self._get_ipc_broker_port(server_stanzas)
+        )
         if ipc_broker_port is None:
             self._logger.info("IPC broker port not found in server.conf")
             return None
@@ -602,7 +614,9 @@ class ObservabilityService:
             )
             return None
 
-    def _is_spotlight_metrics_enabled(self) -> bool:
+    def _is_spotlight_metrics_enabled(
+        self, server_stanzas: Optional[dict] = None
+    ) -> bool:
         """Check ``server.conf`` that Spotlight accepts OTel metrics.
 
         The IPC broker advertises the Spotlight port whenever the collector
@@ -621,7 +635,11 @@ class ObservabilityService:
         Returns ``False`` when ``server.conf`` cannot be read.
         """
         try:
-            stanzas = get_conf_stanzas("server")
+            stanzas = (
+                server_stanzas
+                if server_stanzas is not None
+                else get_conf_stanzas("server")
+            )
         except Exception as error:
             self._logger.info(
                 "Failed to read Spotlight settings from server.conf: %s",
@@ -660,31 +678,9 @@ class ObservabilityService:
                 return False
         return True
 
-    def _is_otlp_endpoint_ready(self, grpc, endpoint: str, credentials) -> bool:
-        """Return whether a gRPC server accepts a TLS connection at *endpoint*.
-
-        Opens a short-lived channel with the Spotlight certificate and waits
-        up to ``_OTLP_PROBE_TIMEOUT_SECONDS`` for it to become ready. This
-        catches an advertised port that nothing listens on, or that does
-        not accept this certificate, before any metrics are exported.
-        """
-        channel = grpc.secure_channel(endpoint, credentials)
-        try:
-            grpc.channel_ready_future(channel).result(
-                timeout=_OTLP_PROBE_TIMEOUT_SECONDS
-            )
-            return True
-        except Exception as error:
-            self._logger.info(
-                "OTLP endpoint %s not reachable, OTLP export disabled: %s",
-                endpoint,
-                _safe_exception_repr(error),
-            )
-            return False
-        finally:
-            channel.close()
-
-    def _resolve_otlp_port(self) -> Optional[str]:
+    def _resolve_otlp_port(
+        self, server_stanzas: Optional[dict] = None
+    ) -> Optional[str]:
         """Resolve the OTLP receiver port using a two-step lookup.
 
         1. Reads the ``SPOTLIGHT_OTEL_RECEIVER_PORT`` environment variable.
@@ -701,7 +697,9 @@ class ObservabilityService:
         self._logger.info(
             "SPOTLIGHT_OTEL_RECEIVER_PORT not set, attempting IPC broker discovery"
         )
-        return self._discover_otlp_port_via_ipc_broker()
+        if server_stanzas is None:
+            return self._discover_otlp_port_via_ipc_broker()
+        return self._discover_otlp_port_via_ipc_broker(server_stanzas)
 
     def _create_otlp_exporter(self) -> Optional[MetricExporter]:
         """Create a TLS-secured OTLP gRPC exporter targeting the Spotlight collector.
@@ -727,19 +725,26 @@ class ObservabilityService:
           ``SPOTLIGHT_OTEL_RECEIVER_PORT`` is set explicitly.
         - The OTLP port cannot be resolved (see :meth:`_resolve_otlp_port`).
         - The certificate file does not exist.
-        - No gRPC server accepts a TLS connection on the port (see
-          :meth:`_is_otlp_endpoint_ready`).
         - Any other exception occurs during exporter construction (including a
           missing ``grpcio`` package).
         """
         os.environ.setdefault("GRPC_VERBOSITY", "NONE")
 
         try:
-            if (
-                not os.environ.get("SPOTLIGHT_OTEL_RECEIVER_PORT")
-                and not self._is_spotlight_metrics_enabled()
-            ):
-                return None
+            server_stanzas = None
+            if not os.environ.get("SPOTLIGHT_OTEL_RECEIVER_PORT"):
+                # Read server.conf once and share it between the metrics gate
+                # and IPC broker port lookup. get_conf_stanzas() invokes btool.
+                try:
+                    server_stanzas = get_conf_stanzas("server")
+                except Exception as error:
+                    self._logger.info(
+                        "Failed to read Spotlight settings from server.conf: %s",
+                        _safe_exception_str(error),
+                    )
+                    return None
+                if not self._is_spotlight_metrics_enabled(server_stanzas):
+                    return None
 
             import grpc
             from opentelemetry.exporter.otlp.proto.grpc.metric_exporter import (
@@ -747,7 +752,7 @@ class ObservabilityService:
             )
 
             splunk_home = os.environ.get("SPLUNK_HOME", "/opt/splunk")
-            otel_port = self._resolve_otlp_port()
+            otel_port = self._resolve_otlp_port(server_stanzas)
 
             self._logger.info(
                 "OTLP configuration: otel_port=%s, SPLUNK_HOME=%s",
@@ -784,9 +789,6 @@ class ObservabilityService:
                 server_cert = f.read()
 
             credentials = grpc.ssl_channel_credentials(root_certificates=server_cert)
-            if not self._is_otlp_endpoint_ready(grpc, endpoint, credentials):
-                return None
-
             exporter = OTLPMetricExporter(
                 endpoint=endpoint,
                 credentials=credentials,
