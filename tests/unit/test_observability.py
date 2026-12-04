@@ -1413,7 +1413,6 @@ class TestObservabilityService:
         cert_path = tmp_path / "var/packages/data/spotlight-collector"
         cert_path.mkdir(parents=True)
         (cert_path / "server.crt").write_bytes(b"fake-cert")
-
         svc = ObservabilityService.__new__(ObservabilityService)
         svc._logger = logger
 
@@ -2326,3 +2325,150 @@ class TestGrpcTlsHandshakeStderrSuppression:
 
         assert "Handshake failed" in control.stderr
         assert "Handshake failed" not in suppressed.stderr
+
+
+# ---------------------------------------------------------------------------
+# Spotlight availability checks and exporter construction
+# ---------------------------------------------------------------------------
+
+
+def _bare_service(logger):
+    svc = ObservabilityService.__new__(ObservabilityService)
+    svc._logger = logger
+    return svc
+
+
+def _server_conf(teleport_supervisor=None, spotlight=None):
+    stanzas = {"ipc_broker": {"port": "8194"}}
+    if teleport_supervisor is not None:
+        stanzas["teleport_supervisor"] = teleport_supervisor
+    if spotlight is not None:
+        stanzas["spotlight"] = spotlight
+    return stanzas
+
+
+class TestSpotlightMetricsEnabled:
+    @pytest.mark.parametrize(
+        "stanzas, expected",
+        [
+            # Splunk Enterprise defaults: OTel metrics are off.
+            (
+                _server_conf(
+                    {"enable_splunk_spotlight": "true"},
+                    {
+                        "enable_otlp_metrics": "false",
+                        "enable_otlp_metrics_export": "true",
+                    },
+                ),
+                False,
+            ),
+            # Keys missing entirely: spec default for enable_otlp_metrics is false.
+            (_server_conf(), False),
+            (
+                _server_conf(
+                    {"enable_splunk_spotlight": "true"},
+                    {"enable_otlp_metrics": "true", "enable_otlp_metrics_export": "1"},
+                ),
+                True,
+            ),
+            # Only enable_otlp_metrics set: the other two use their true defaults.
+            (_server_conf(spotlight={"enable_otlp_metrics": "true"}), True),
+            (
+                _server_conf(
+                    {"enable_splunk_spotlight": "false"},
+                    {"enable_otlp_metrics": "true"},
+                ),
+                False,
+            ),
+            (
+                _server_conf(
+                    spotlight={
+                        "enable_otlp_metrics": "true",
+                        "enable_otlp_metrics_export": "false",
+                    }
+                ),
+                False,
+            ),
+        ],
+    )
+    def test_settings(self, logger, monkeypatch, stanzas, expected):
+        monkeypatch.setattr(
+            "solnlib.observability.get_conf_stanzas", lambda conf: stanzas
+        )
+        assert _bare_service(logger)._is_spotlight_metrics_enabled() is expected
+
+    def test_logs_which_setting_disabled_export(self, logger, monkeypatch):
+        monkeypatch.setattr(
+            "solnlib.observability.get_conf_stanzas",
+            lambda conf: _server_conf(spotlight={"enable_otlp_metrics": "false"}),
+        )
+        _bare_service(logger)._is_spotlight_metrics_enabled()
+        args = logger.info.call_args.args
+        assert args[1:] == ("spotlight", "enable_otlp_metrics", "false")
+
+    def test_unreadable_server_conf_disables_export(self, logger, monkeypatch):
+        def boom(conf):
+            raise RuntimeError("btool failed")
+
+        monkeypatch.setattr("solnlib.observability.get_conf_stanzas", boom)
+        assert _bare_service(logger)._is_spotlight_metrics_enabled() is False
+
+    def test_create_exporter_skips_broker_when_metrics_disabled(
+        self, logger, monkeypatch
+    ):
+        monkeypatch.delenv("SPOTLIGHT_OTEL_RECEIVER_PORT", raising=False)
+        monkeypatch.setattr(
+            "solnlib.observability.get_conf_stanzas", lambda conf: _server_conf()
+        )
+        discover = MagicMock(return_value="35157")
+        monkeypatch.setattr(
+            "solnlib.observability.ObservabilityService._discover_otlp_port_via_ipc_broker",
+            discover,
+        )
+        assert ObservabilityService._create_otlp_exporter(_bare_service(logger)) is None
+        discover.assert_not_called()
+
+    def test_env_port_override_bypasses_config_check(
+        self, logger, monkeypatch, tmp_path
+    ):
+        monkeypatch.setenv("SPOTLIGHT_OTEL_RECEIVER_PORT", "4317")
+        monkeypatch.setenv("SPLUNK_HOME", str(tmp_path))
+        enabled = MagicMock(return_value=False)
+        monkeypatch.setattr(
+            "solnlib.observability.ObservabilityService._is_spotlight_metrics_enabled",
+            enabled,
+        )
+        # No cert, so construction still stops later; the gate must not run.
+        ObservabilityService._create_otlp_exporter(_bare_service(logger))
+        enabled.assert_not_called()
+
+
+class TestOtlpExporterConstruction:
+    @staticmethod
+    def _install_fake_otlp(monkeypatch, tmp_path):
+        monkeypatch.setenv("SPOTLIGHT_OTEL_RECEIVER_PORT", "35157")
+        monkeypatch.setenv("SPLUNK_HOME", str(tmp_path))
+        cert_path = tmp_path / "var/packages/data/spotlight-collector"
+        cert_path.mkdir(parents=True)
+        (cert_path / "server.crt").write_bytes(b"fake-cert")
+        mock_grpc = MagicMock()
+        monkeypatch.setitem(sys.modules, "grpc", mock_grpc)
+        exporter_cls = MagicMock()
+        otlp_module = MagicMock(OTLPMetricExporter=exporter_cls)
+        monkeypatch.setitem(
+            sys.modules,
+            "opentelemetry.exporter.otlp.proto.grpc.metric_exporter",
+            otlp_module,
+        )
+        return mock_grpc, exporter_cls
+
+    def test_exporter_is_constructed_without_endpoint_probe(
+        self, logger, monkeypatch, tmp_path
+    ):
+        mock_grpc, exporter_cls = self._install_fake_otlp(monkeypatch, tmp_path)
+        result = ObservabilityService._create_otlp_exporter(_bare_service(logger))
+        from solnlib.observability import _CircuitBreakerExporter
+
+        assert isinstance(result, _CircuitBreakerExporter)
+        exporter_cls.assert_called_once()
+        mock_grpc.secure_channel.assert_not_called()
