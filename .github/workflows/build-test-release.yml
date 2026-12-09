@@ -67,40 +67,35 @@ jobs:
       - name: run fossa test
         shell: bash
         run: |
-          test_json="${RUNNER_TEMP}/fossa-test.json"
-          test_stderr="${RUNNER_TEMP}/fossa-test.stderr"
+          test_log="${RUNNER_TEMP}/fossa-test.log"
+          set -o pipefail
           set +e
-          fossa test --format json >"$test_json" 2>"$test_stderr"
-          fossa_exit_code=$?
+          fossa test --debug 2>&1 | tee "$test_log"
+          fossa_exit_code=${PIPESTATUS[0]}
           set -e
 
-          if [[ "$fossa_exit_code" -eq 0 && ! -s "$test_json" ]]; then
-            echo "FOSSA test completed with no policy findings"
+          if [[ "$fossa_exit_code" -eq 0 ]]; then
             exit 0
           fi
 
-          if [[ "$fossa_exit_code" -eq 1 ]] && jq -e '
-            type == "object" and
-            (.count | type == "number") and .count > 0 and
-            (.issues | type == "array") and .count == (.issues | length) and
-            (.status | type == "string") and
-            all(.issues[];
-              type == "object" and
-              (.id | type == "number") and
-              (.type | type == "string") and
-              (.revisionId | type == "string")
-            )
-          ' "$test_json" >/dev/null; then
-            issue_count=$(jq -r '.count' "$test_json")
-            echo "::warning::FOSSA reported ${issue_count} license/security policy finding(s); findings are advisory"
-            cat "$test_json"
+          normalized_log="${RUNNER_TEMP}/fossa-test.normalized.log"
+          sed -E 's/\x1B\[[0-9;]*m//g' "$test_log" > "$normalized_log"
+          finding_count=$(grep -cE '^[[:space:]]*⚑ ' "$normalized_log" || true)
+          reported_issue_count=$(sed -nE 's/.*The scan has revealed issues\. Number of issues found: ([0-9]+).*/\1/p' "$normalized_log" | tail -n 1)
+          expected_error="The scan has revealed issues. Number of issues found: ${reported_issue_count}"
+          error_messages=$(sed -nE 's/.*Error:[[:space:]]*(.*)/\1/p' "$normalized_log")
+          policy_error_count=$(printf '%s\n' "$error_messages" | grep -Fxc "$expected_error" || true)
+          unexpected_errors=$(printf '%s\n' "$error_messages" | grep -Fvx "$expected_error" || true)
+
+          if [[ "$fossa_exit_code" -eq 1 && "$finding_count" -gt 0 && \
+                "$finding_count" == "$reported_issue_count" && "$policy_error_count" -gt 0 && \
+                -z "$unexpected_errors" ]]; then
+            echo "::warning::FOSSA reported ${finding_count} license/security policy finding(s); findings are advisory"
             exit 0
           fi
 
-          echo "::error::FOSSA test execution failed or returned an invalid issue report (exit code ${fossa_exit_code})"
-          cat "$test_stderr" >&2
-          cat "$test_json" >&2
-          exit 1
+          echo "::error::FOSSA test execution failed or returned an unrecognized issue report (exit code ${fossa_exit_code})"
+          exit "$fossa_exit_code"
         env:
           FOSSA_API_KEY: ${{ secrets.FOSSA_API_KEY }}
 
