@@ -77,13 +77,17 @@ jobs:
         shell: bash
         run: |
           test_log="${RUNNER_TEMP}/fossa-test.log"
+          finding_count=$(grep -cE '^[[:space:]]*⚑ ' "$test_log" || true)
+          reported_issue_count=$(sed -nE 's/.*The scan has revealed issues\. Number of issues found: ([0-9]+).*/\1/p' "$test_log" | tail -n 1)
+
+          if [[ "$finding_count" -gt 0 && "$finding_count" == "$reported_issue_count" ]]; then
+            echo "::warning::FOSSA reported ${finding_count} policy finding(s); policy findings are advisory"
+            exit 0
+          fi
+
           if grep -Eq '\[ERROR\]|Relevant Errors' "$test_log"; then
             echo "::error::FOSSA test reported an execution error"
             exit 1
-          fi
-          if grep -Eq '^[[:space:]]*⚑ ' "$test_log"; then
-            echo "::warning::FOSSA policy findings are advisory"
-            exit 0
           fi
           echo "::error::FOSSA test failed without reporting policy findings"
           exit 1
