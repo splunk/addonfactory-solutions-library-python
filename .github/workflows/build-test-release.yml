@@ -25,14 +25,35 @@ jobs:
         uses: splunk/addonfactory-test-matrix-action@v2
 
   fossa-scan:
-    continue-on-error: true
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: run fossa anlyze and create report
+      - name: run fossa analyze and create report
+        shell: bash
         run: |
           curl -H 'Cache-Control: no-cache' https://raw.githubusercontent.com/fossas/fossa-cli/master/install-latest.sh | bash
-          fossa analyze --debug
+          analyze_log="${RUNNER_TEMP}/fossa-analyze.log"
+          set -o pipefail
+          set +e
+          fossa analyze --debug 2>&1 | tee "$analyze_log"
+          analyze_exit_code=${PIPESTATUS[0]}
+          set -e
+
+          if [[ "$analyze_exit_code" -ne 0 ]]; then
+            echo "::error::FOSSA analyze exited with status ${analyze_exit_code}"
+            exit "$analyze_exit_code"
+          fi
+
+          if grep -Eq '\[ERROR\]|Relevant Errors' "$analyze_log"; then
+            echo "::error::FOSSA reported an analysis error"
+            exit 1
+          fi
+
+          if ! grep -Eq 'projects scanned;.*[1-9][0-9]* succeeded' "$analyze_log"; then
+            echo "::error::FOSSA did not successfully analyze any project"
+            exit 1
+          fi
+
           fossa report attribution --format text > /tmp/THIRDPARTY
         env:
           FOSSA_API_KEY: ${{ secrets.FOSSA_API_KEY }}
@@ -42,10 +63,30 @@ jobs:
           name: THIRDPARTY
           path: /tmp/THIRDPARTY
       - name: run fossa test
+        id: fossa-test
+        # Policy findings are advisory; the next step re-fails execution errors.
+        continue-on-error: true
+        shell: bash
         run: |
-          fossa test --debug
+          set -o pipefail
+          fossa test --debug 2>&1 | tee "${RUNNER_TEMP}/fossa-test.log"
         env:
           FOSSA_API_KEY: ${{ secrets.FOSSA_API_KEY }}
+      - name: fail if FOSSA test did not complete
+        if: steps.fossa-test.outcome == 'failure'
+        shell: bash
+        run: |
+          test_log="${RUNNER_TEMP}/fossa-test.log"
+          if grep -Eq '\[ERROR\]|Relevant Errors' "$test_log"; then
+            echo "::error::FOSSA test reported an execution error"
+            exit 1
+          fi
+          if grep -Eq '^[[:space:]]*⚑ ' "$test_log"; then
+            echo "::warning::FOSSA policy findings are advisory"
+            exit 0
+          fi
+          echo "::error::FOSSA test failed without reporting policy findings"
+          exit 1
 
   compliance-copyrights:
     runs-on: ubuntu-latest
