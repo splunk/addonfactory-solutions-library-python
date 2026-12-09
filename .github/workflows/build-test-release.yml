@@ -25,6 +25,9 @@ jobs:
         uses: splunk/addonfactory-test-matrix-action@v2
 
   fossa-scan:
+    continue-on-error: true
+    outputs:
+      classification: ${{ steps.fossa-classify.outputs.classification }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -65,6 +68,7 @@ jobs:
           name: THIRDPARTY
           path: /tmp/THIRDPARTY
       - name: run fossa test
+        id: fossa-test
         shell: bash
         run: |
           test_log="${RUNNER_TEMP}/fossa-test.log"
@@ -73,8 +77,34 @@ jobs:
           fossa test --debug 2>&1 | tee "$test_log"
           fossa_exit_code=${PIPESTATUS[0]}
           set -e
+          echo "exit_code=${fossa_exit_code}" >> "$GITHUB_OUTPUT"
+          exit "$fossa_exit_code"
+        env:
+          FOSSA_API_KEY: ${{ secrets.FOSSA_API_KEY }}
+
+      - name: classify fossa test result
+        id: fossa-classify
+        if: always() && steps.fossa-test.outcome != 'skipped'
+        shell: bash
+        env:
+          FOSSA_TEST_EXIT_CODE: ${{ steps.fossa-test.outputs.exit_code }}
+        run: |
+          test_log="${RUNNER_TEMP}/fossa-test.log"
+          fossa_exit_code="${FOSSA_TEST_EXIT_CODE}"
+
+          if [[ ! "$fossa_exit_code" =~ ^[0-9]+$ || ! -f "$test_log" ]]; then
+            echo "classification=execution_error" >> "$GITHUB_OUTPUT"
+            echo "::error::FOSSA test did not produce a result log and exit code"
+            exit 1
+          fi
 
           if [[ "$fossa_exit_code" -eq 0 ]]; then
+            if grep -Eq '\[ERROR\]|Relevant Errors' "$test_log"; then
+              echo "classification=execution_error" >> "$GITHUB_OUTPUT"
+              echo "::error::FOSSA reported a test execution error"
+              exit 1
+            fi
+            echo "classification=clean" >> "$GITHUB_OUTPUT"
             exit 0
           fi
 
@@ -90,14 +120,40 @@ jobs:
           if [[ "$fossa_exit_code" -eq 1 && "$finding_count" -gt 0 && \
                 "$finding_count" == "$reported_issue_count" && "$policy_error_count" -gt 0 && \
                 -z "$unexpected_errors" ]]; then
-            echo "::warning::FOSSA reported ${finding_count} license/security policy finding(s); findings are advisory"
-            exit 0
+            echo "classification=policy_findings" >> "$GITHUB_OUTPUT"
+            echo "::warning::FOSSA reported ${finding_count} license/security policy finding(s)"
+            exit 1
           fi
 
+          echo "classification=execution_error" >> "$GITHUB_OUTPUT"
           echo "::error::FOSSA test execution failed or returned an unrecognized issue report (exit code ${fossa_exit_code})"
-          exit "$fossa_exit_code"
+          exit 1
+
+  fossa-result-gate:
+    name: validate FOSSA result
+    needs:
+      - fossa-scan
+    if: always() && !cancelled()
+    runs-on: ubuntu-latest
+    steps:
+      - name: check FOSSA classification
+        shell: bash
         env:
-          FOSSA_API_KEY: ${{ secrets.FOSSA_API_KEY }}
+          FOSSA_CLASSIFICATION: ${{ needs.fossa-scan.outputs.classification }}
+        run: |
+          case "$FOSSA_CLASSIFICATION" in
+            clean|policy_findings)
+              exit 0
+              ;;
+            execution_error|"")
+              echo "::error::FOSSA analysis or test execution failed"
+              exit 1
+              ;;
+            *)
+              echo "::error::Unrecognized FOSSA result classification: ${FOSSA_CLASSIFICATION}"
+              exit 1
+              ;;
+          esac
 
   compliance-copyrights:
     runs-on: ubuntu-latest
@@ -206,6 +262,7 @@ jobs:
   publish:
     needs:
       - fossa-scan
+      - fossa-result-gate
       - compliance-copyrights
       - pre-commit
       - semgrep
