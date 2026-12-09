@@ -27,7 +27,7 @@ jobs:
   fossa-scan:
     continue-on-error: true
     outputs:
-      classification: ${{ steps.fossa-classify.outputs.classification }}
+      classification: ${{ steps.fossa-test.outputs.classification }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -77,26 +77,6 @@ jobs:
           fossa test --debug 2>&1 | tee "$test_log"
           fossa_exit_code=${PIPESTATUS[0]}
           set -e
-          echo "exit_code=${fossa_exit_code}" >> "$GITHUB_OUTPUT"
-          exit "$fossa_exit_code"
-        env:
-          FOSSA_API_KEY: ${{ secrets.FOSSA_API_KEY }}
-
-      - name: classify fossa test result
-        id: fossa-classify
-        if: always() && steps.fossa-test.outcome != 'skipped'
-        shell: bash
-        env:
-          FOSSA_TEST_EXIT_CODE: ${{ steps.fossa-test.outputs.exit_code }}
-        run: |
-          test_log="${RUNNER_TEMP}/fossa-test.log"
-          fossa_exit_code="${FOSSA_TEST_EXIT_CODE}"
-
-          if [[ ! "$fossa_exit_code" =~ ^[0-9]+$ || ! -f "$test_log" ]]; then
-            echo "classification=execution_error" >> "$GITHUB_OUTPUT"
-            echo "::error::FOSSA test did not produce a result log and exit code"
-            exit 1
-          fi
 
           if [[ "$fossa_exit_code" -eq 0 ]]; then
             if grep -Eq '\[ERROR\]|Relevant Errors' "$test_log"; then
@@ -128,6 +108,8 @@ jobs:
           echo "classification=execution_error" >> "$GITHUB_OUTPUT"
           echo "::error::FOSSA test execution failed or returned an unrecognized issue report (exit code ${fossa_exit_code})"
           exit 1
+        env:
+          FOSSA_API_KEY: ${{ secrets.FOSSA_API_KEY }}
 
   fossa-result-gate:
     name: validate FOSSA result
