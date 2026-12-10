@@ -101,7 +101,7 @@ jobs:
                 "$finding_count" == "$reported_issue_count" && "$policy_error_count" -gt 0 && \
                 -z "$unexpected_errors" ]]; then
             echo "classification=policy_findings" >> "$GITHUB_OUTPUT"
-            echo "::warning::FOSSA reported ${finding_count} license/security policy finding(s)"
+            echo "::error::FOSSA reported ${finding_count} license/security policy finding(s)"
             exit 1
           fi
 
