@@ -41,11 +41,15 @@ Typical usage::
     from solnlib.observability import StanzaObservabilityRecorder
 
     logger = logging.getLogger(__name__)
+    session_key = metadata["session_key"]  # from the modular input request
 
-    with StanzaObservabilityRecorder("my-input", logger, stanza_name) as obs:
+    with StanzaObservabilityRecorder(
+        "my-input", logger, stanza_name, session_key=session_key
+    ) as obs:
         obs.record(len(events), total_bytes)
 """
 
+import __main__
 import json
 import logging
 import os
@@ -54,7 +58,7 @@ import threading
 import urllib.request
 from typing import Callable, ClassVar, Optional, Union
 from ._observability_flush import _register_controller
-from .splunkenv import _get_running_app_name, get_conf_stanzas
+from .splunkenv import _get_running_app_name, getSessionKey, get_conf_stanzas
 from .utils import is_true
 from opentelemetry.metrics import Instrument, Meter
 from opentelemetry.sdk.metrics import MeterProvider, Counter, Histogram
@@ -358,10 +362,12 @@ class ObservabilityService:
         )
 
         logger = logging.getLogger(__name__)
+        session_key = metadata["session_key"]  # from the modular input request
 
         obs = ObservabilityService(
             modinput_type="my-input",
             logger=logger,
+            session_key=session_key,
             ta_name="my_ta",
             ta_version="1.0.0",
             extra_exporters=[LoggerMetricExporter(logger)],
@@ -382,6 +388,7 @@ class ObservabilityService:
         ta_name: Optional[str] = None,
         ta_version: Optional[str] = None,
         extra_exporters: Optional[list[MetricExporter]] = None,
+        session_key: Optional[str] = None,
     ):
         """Initialise the observability service.
 
@@ -409,8 +416,11 @@ class ObservabilityService:
                 for local debug logging).  Each is wrapped in a
                 ``PeriodicExportingMetricReader`` automatically, identical to
                 how the OTLP exporter is handled.
+            session_key: Splunk session key received by the modular input.
+                Passed to the IPC Broker discovery request as a Splunk token.
         """
         self._logger: _Logger = logger
+        self._session_key = session_key
         self.event_count_counter: Optional[Counter] = None
         self.event_bytes_counter: Optional[Counter] = None
         self._meter: Optional[Meter] = None
@@ -569,9 +579,10 @@ class ObservabilityService:
 
         Makes an HTTPS request to the local IPC broker's ``/v2/discover``
         endpoint (TLS verification disabled because the broker uses a
-        self-signed certificate).  Returns the port as a string on success, or
-        ``None`` if the broker is unreachable, returns an error, or reports
-        ``"success": false``.
+        self-signed certificate) with the current Splunk session key in the
+        ``Authorization`` header. Returns the port as a string on success, or
+        ``None`` if no session key is available, the broker is unreachable,
+        returns an error, or reports ``"success": false``.
         """
         ipc_broker_port = (
             self._get_ipc_broker_port()
@@ -595,7 +606,23 @@ class ObservabilityService:
             ctx.check_hostname = False
             ctx.verify_mode = ssl.CERT_NONE
 
-            req = urllib.request.Request(url)
+            session_key = self._session_key
+            if not session_key:
+                try:
+                    session_key = getSessionKey()
+                except Exception:
+                    session_key = None
+                if not session_key:
+                    session_key = getattr(__main__, "___sessionKey", None)
+            if not session_key:
+                self._logger.info(
+                    "IPC broker discovery skipped: Splunk session key unavailable"
+                )
+                return None
+
+            req = urllib.request.Request(
+                url, headers={"Authorization": f"Splunk {session_key}"}
+            )
             with urllib.request.urlopen(req, context=ctx, timeout=5) as resp:
                 data = json.loads(resp.read().decode())
 
@@ -969,9 +996,12 @@ class StanzaObservabilityRecorder:
         from solnlib.observability import StanzaObservabilityRecorder
 
         logger = logging.getLogger(__name__)
+        # `session_key` comes from the modular input's metadata.
 
-        def collect(stanza_name: str) -> None:
-            with StanzaObservabilityRecorder("my-input", logger, stanza_name) as obs:
+        def collect(stanza_name: str, session_key: str) -> None:
+            with StanzaObservabilityRecorder(
+                "my-input", logger, stanza_name, session_key=session_key
+            ) as obs:
                 events = fetch_events()
                 obs.record(len(events), sum(len(e) for e in events))
 
@@ -979,7 +1009,10 @@ class StanzaObservabilityRecorder:
 
         from solnlib.observability import StanzaObservabilityRecorder, ATTR_MODINPUT_NAME
 
-        with StanzaObservabilityRecorder("my-input", logger, stanza_name) as obs:
+        # `session_key` comes from the modular input's metadata.
+        with StanzaObservabilityRecorder(
+            "my-input", logger, stanza_name, session_key=session_key
+        ) as obs:
             latency_histogram = obs.register_instrument(
                 lambda meter: meter.create_histogram(
                     name="my_ta.request.latency",
@@ -1000,6 +1033,7 @@ class StanzaObservabilityRecorder:
         modinput_type: str,
         logger: _Logger,
         stanza_name: str,
+        session_key: Optional[str] = None,
     ) -> None:
         """Initialise a stanza-scoped recorder.
 
@@ -1019,6 +1053,11 @@ class StanzaObservabilityRecorder:
             stanza_name: The name of the input stanza being collected (e.g.
                 ``"my_stanza"``).  Attached as ``"splunk.modinput.name"``
                 on every recorded data point.
+            session_key: Session key received by the modular input. Only the
+                first recorder for a given ``modinput_type`` supplies a key
+                (or ``None``) when creating the shared service in this process.
+                Later recorders reuse that service without updating its key or
+                retrying IPC Broker discovery, even if initial discovery failed.
         """
         self._logger = logger
         if type(modinput_type) is not str or not _is_safe_identifier_str(modinput_type):
@@ -1032,12 +1071,12 @@ class StanzaObservabilityRecorder:
                 f"{_sanitize_for_log(type(stanza_name).__name__)}"
             )
         self._stanza_name = stanza_name
-        self._service = self._get_or_create_service(modinput_type, logger)
+        self._service = self._get_or_create_service(modinput_type, logger, session_key)
         self._emit_zero_baseline()
 
     @classmethod
     def _get_or_create_service(
-        cls, modinput_type: str, logger: _Logger
+        cls, modinput_type: str, logger: _Logger, session_key: Optional[str] = None
     ) -> ObservabilityService:
         """Return the cached service for *modinput_type*, creating it if needed.
 
@@ -1051,6 +1090,7 @@ class StanzaObservabilityRecorder:
                     modinput_type=modinput_type,
                     logger=logger,
                     extra_exporters=[LoggerMetricExporter(logger)],
+                    session_key=session_key,
                 )
         return cls._instances[modinput_type]
 
