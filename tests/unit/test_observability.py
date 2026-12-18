@@ -14,6 +14,7 @@
 # limitations under the License.
 #
 
+import __main__
 import contextlib
 import io
 import logging
@@ -24,6 +25,7 @@ import subprocess
 import sys
 import threading
 from unittest.mock import MagicMock, patch
+from urllib.error import HTTPError, URLError
 
 import pytest
 from opentelemetry.sdk.metrics import Counter, Histogram
@@ -600,7 +602,7 @@ class TestCircuitBreakerExporter:
 # ---------------------------------------------------------------------------
 
 
-def _make_service(logger, monkeypatch, extra_exporters=None):
+def _make_service(logger, monkeypatch, extra_exporters=None, *, session_key=None):
     """Create an ObservabilityService with OTLP disabled and app.conf
     mocked."""
     monkeypatch.setattr(
@@ -613,6 +615,7 @@ def _make_service(logger, monkeypatch, extra_exporters=None):
         ta_name="my_ta",
         ta_version="1.0.0",
         extra_exporters=extra_exporters,
+        session_key=session_key,
     )
 
 
@@ -957,19 +960,48 @@ class TestObservabilityService:
         # Act / Assert
         assert svc._discover_otlp_port_via_ipc_broker() is None
 
-    def test_discover_otlp_port_returns_none_on_http_error(self, logger, monkeypatch):
+    def test_discover_otlp_port_returns_none_when_broker_unreachable(
+        self, logger, monkeypatch
+    ):
         # Arrange
         monkeypatch.setattr(
             "solnlib.observability.ObservabilityService._get_ipc_broker_port",
             lambda self: 8088,
         )
-        monkeypatch.setattr(
-            "urllib.request.urlopen",
-            MagicMock(side_effect=Exception("connection refused")),
+        urlopen = MagicMock(
+            side_effect=URLError(ConnectionRefusedError("connection refused"))
         )
-        svc = _make_service(logger, monkeypatch)
+        monkeypatch.setattr("urllib.request.urlopen", urlopen)
+        svc = _make_service(logger, monkeypatch, session_key="modinput-key")
         # Act / Assert
         assert svc._discover_otlp_port_via_ipc_broker() is None
+        urlopen.assert_called_once()
+        logger.info.assert_any_call(
+            "IPC broker OTLP port discovery failed: %s",
+            "<urlopen error connection refused>",
+        )
+
+    def test_discover_otlp_port_returns_none_on_unauthorized(self, logger, monkeypatch):
+        # Arrange
+        monkeypatch.setattr(
+            "solnlib.observability.ObservabilityService._get_ipc_broker_port",
+            lambda self: 8088,
+        )
+        urlopen = MagicMock(
+            side_effect=HTTPError(
+                "https://127.0.0.1:8088/v2/discover", 401, "Unauthorized", None, None
+            )
+        )
+        monkeypatch.setattr("urllib.request.urlopen", urlopen)
+        svc = _make_service(logger, monkeypatch, session_key="modinput-key")
+        # Act / Assert
+        assert svc._discover_otlp_port_via_ipc_broker() is None
+        urlopen.assert_called_once()
+        assert any(
+            call.args[0] == "IPC broker OTLP port discovery failed: %s"
+            and "401" in call.args[1]
+            for call in logger.info.call_args_list
+        )
 
     def test_discover_otlp_port_returns_none_on_unsuccessful_response(
         self, logger, monkeypatch
@@ -983,25 +1015,73 @@ class TestObservabilityService:
         mock_resp.__enter__ = lambda s: s
         mock_resp.__exit__ = MagicMock(return_value=False)
         mock_resp.read.return_value = b'{"success": false}'
-        monkeypatch.setattr("urllib.request.urlopen", lambda *a, **kw: mock_resp)
-        svc = _make_service(logger, monkeypatch)
+        urlopen = MagicMock(return_value=mock_resp)
+        monkeypatch.setattr("urllib.request.urlopen", urlopen)
+        svc = _make_service(logger, monkeypatch, session_key="modinput-key")
         # Act / Assert
         assert svc._discover_otlp_port_via_ipc_broker() is None
+        urlopen.assert_called_once()
 
-    def test_discover_otlp_port_returns_port_on_success(self, logger, monkeypatch):
+    @pytest.mark.parametrize(
+        "session_key, splunk_key, lookup_error, expected_key",
+        [
+            pytest.param(
+                "modinput-key", "splunk-key", None, "modinput-key", id="explicit"
+            ),
+            pytest.param(None, "splunk-key", None, "splunk-key", id="splunk-context"),
+            pytest.param(None, "", None, "script-key", id="empty-splunk-key"),
+            pytest.param(
+                None, None, RuntimeError("no context"), "script-key", id="lookup-error"
+            ),
+        ],
+    )
+    def test_discover_otlp_port_sends_authorization_header(
+        self, logger, monkeypatch, session_key, splunk_key, lookup_error, expected_key
+    ):
         # Arrange
         monkeypatch.setattr(
             "solnlib.observability.ObservabilityService._get_ipc_broker_port",
             lambda self: 8088,
         )
+        get_session_key = MagicMock(return_value=splunk_key, side_effect=lookup_error)
+        monkeypatch.setattr("solnlib.observability.getSessionKey", get_session_key)
+        monkeypatch.setattr(__main__, "___sessionKey", "script-key", raising=False)
         mock_resp = MagicMock()
-        mock_resp.__enter__ = lambda s: s
-        mock_resp.__exit__ = MagicMock(return_value=False)
-        mock_resp.read.return_value = b'{"success": true, "port": 4317}'
-        monkeypatch.setattr("urllib.request.urlopen", lambda *a, **kw: mock_resp)
-        svc = _make_service(logger, monkeypatch)
+        mock_resp.__enter__.return_value.read.return_value = (
+            b'{"success": true, "port": 4317}'
+        )
+        urlopen = MagicMock(return_value=mock_resp)
+        monkeypatch.setattr("urllib.request.urlopen", urlopen)
+        svc = _make_service(logger, monkeypatch, session_key=session_key)
         # Act / Assert
         assert svc._discover_otlp_port_via_ipc_broker() == "4317"
+        urlopen.assert_called_once()
+        request = urlopen.call_args.args[0]
+        assert request.get_header("Authorization") == f"Splunk {expected_key}"
+        if session_key is None:
+            get_session_key.assert_called_once_with()
+        else:
+            get_session_key.assert_not_called()
+
+    def test_discover_otlp_port_skips_request_without_session_key(
+        self, logger, monkeypatch
+    ):
+        # Arrange
+        monkeypatch.setattr(
+            "solnlib.observability.ObservabilityService._get_ipc_broker_port",
+            lambda self: 8088,
+        )
+        monkeypatch.setattr("solnlib.observability.getSessionKey", lambda: None)
+        monkeypatch.delattr(__main__, "___sessionKey", raising=False)
+        urlopen = MagicMock()
+        monkeypatch.setattr("urllib.request.urlopen", urlopen)
+        svc = _make_service(logger, monkeypatch)
+        # Act / Assert
+        assert svc._discover_otlp_port_via_ipc_broker() is None
+        urlopen.assert_not_called()
+        logger.info.assert_any_call(
+            "IPC broker discovery skipped: Splunk session key unavailable"
+        )
 
     def test_create_otlp_exporter_returns_none_when_no_port(self, logger, monkeypatch):
         # Arrange
@@ -1679,10 +1759,13 @@ class TestLogLevelDowngrade:
         mock_resp.__exit__ = MagicMock(return_value=False)
         mock_resp.read.return_value = b'{"success": false}'
         monkeypatch.setattr("urllib.request.urlopen", lambda *a, **kw: mock_resp)
-        svc = _make_service(logger, monkeypatch)
+        svc = _make_service(logger, monkeypatch, session_key="modinput-key")
         logger.reset_mock()
         assert svc._discover_otlp_port_via_ipc_broker() is None
-        logger.info.assert_called()
+        logger.info.assert_any_call(
+            "IPC broker discovery returned unsuccessful response: %s",
+            {"success": False},
+        )
         logger.warning.assert_not_called()
 
     def test_discover_otlp_port_exception_uses_safe_str(self, logger, monkeypatch):
@@ -1697,7 +1780,7 @@ class TestLogLevelDowngrade:
             "urllib.request.urlopen",
             MagicMock(side_effect=RuntimeError("boom")),
         )
-        svc = _make_service(logger, monkeypatch)
+        svc = _make_service(logger, monkeypatch, session_key="modinput-key")
         logger.reset_mock()
         assert svc._discover_otlp_port_via_ipc_broker() is None
         assert any("SAFE" in call.args for call in logger.info.call_args_list)
@@ -1852,23 +1935,47 @@ class TestStanzaObservabilityRecorder:
             modinput_type, MagicMock(spec=logging.Logger), stanza_name
         )
 
-    def test_singleton_same_modinput_type_reuses_service(
-        self, monkeypatch, clear_stanza_recorder_cache
+    def test_passes_session_key_to_service(
+        self, logger, monkeypatch, clear_stanza_recorder_cache
     ):
         from solnlib.observability import StanzaObservabilityRecorder
 
+        service = MagicMock()
+        monkeypatch.setattr("solnlib.observability.ObservabilityService", service)
+
+        StanzaObservabilityRecorder(
+            "kql", logger, "stanza-1", session_key="modinput-key"
+        )
+
+        service.assert_called_once()
+        assert service.call_args.kwargs["session_key"] == "modinput-key"
+
+    @pytest.mark.parametrize("first_key", ["first-key", None], ids=["key", "no-key"])
+    def test_singleton_same_modinput_type_keeps_first_session_key(
+        self, logger, monkeypatch, clear_stanza_recorder_cache, first_key
+    ):
+        from solnlib.observability import StanzaObservabilityRecorder
+
+        create_otlp_exporter = MagicMock(return_value=None)
         monkeypatch.setattr(
             "solnlib.observability.ObservabilityService._create_otlp_exporter",
-            lambda self: None,
+            create_otlp_exporter,
         )
-        logger = MagicMock(spec=logging.Logger)
-        r1 = StanzaObservabilityRecorder("kql", logger, "stanza-1")
-        r2 = StanzaObservabilityRecorder("kql", logger, "stanza-2")
-        assert (
-            StanzaObservabilityRecorder._instances["kql"]
-            is StanzaObservabilityRecorder._instances["kql"]
+        monkeypatch.setattr(
+            "solnlib.observability.ObservabilityService._read_ta_info",
+            lambda self: ("my_ta", "1.0.0"),
         )
+
+        r1 = StanzaObservabilityRecorder(
+            "kql", logger, "stanza-1", session_key=first_key
+        )
+        r2 = StanzaObservabilityRecorder(
+            "kql", logger, "stanza-2", session_key="second-key"
+        )
+
         assert r1._service is r2._service
+        assert r2._service._session_key == first_key
+        create_otlp_exporter.assert_called_once()
 
     def test_singleton_different_modinput_types_create_separate_services(
         self, monkeypatch, clear_stanza_recorder_cache

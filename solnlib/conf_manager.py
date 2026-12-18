@@ -298,7 +298,7 @@ class ConfFile:
            >>> conf.update('test_stanza', {'k1': 1, 'k2': 2}, ['k1'])
         """
 
-        stanza = self._filter_stanza(stanza)
+        stanza = self._filter_stanza(stanza.copy())
         encrypted_stanza = self._encrypt_stanza(stanza_name, stanza, encrypt_keys)
 
         try:

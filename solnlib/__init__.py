@@ -55,4 +55,4 @@ __all__ = [
     "utils",
 ]
 
-__version__ = "8.2.2"
+__version__ = "8.3.0-beta.1"
