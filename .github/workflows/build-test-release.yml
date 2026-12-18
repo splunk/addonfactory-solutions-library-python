@@ -26,13 +26,39 @@ jobs:
 
   fossa-scan:
     continue-on-error: true
+    outputs:
+      classification: ${{ steps.fossa-test.outputs.classification }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: run fossa anlyze and create report
+      - name: run fossa analyze and create report
+        shell: bash
         run: |
-          curl -H 'Cache-Control: no-cache' https://raw.githubusercontent.com/fossas/fossa-cli/master/install-latest.sh | bash
-          fossa analyze --debug
+          curl -H 'Cache-Control: no-cache' https://raw.githubusercontent.com/fossas/fossa-cli/master/install-latest.sh | bash -s -- v3.24.0
+          analyze_log="${RUNNER_TEMP}/fossa-analyze.log"
+          set -o pipefail
+          set +e
+          fossa analyze --debug 2>&1 | tee "$analyze_log"
+          analyze_exit_code=${PIPESTATUS[0]}
+          set -e
+
+          if [[ "$analyze_exit_code" -ne 0 ]]; then
+            echo "::error::FOSSA analyze exited with status ${analyze_exit_code}"
+            exit "$analyze_exit_code"
+          fi
+
+          if grep -Eq '\[ERROR\]|Relevant Errors' "$analyze_log"; then
+            echo "::error::FOSSA reported an analysis error"
+            exit 1
+          fi
+
+          scan_summary=$(grep -E 'projects scanned;' "$analyze_log" | tail -n 1 || true)
+          if [[ ! "$scan_summary" =~ ([0-9]+)[[:space:]]+succeeded.*([0-9]+)[[:space:]]+failed ]] || \
+             (( BASH_REMATCH[1] == 0 || BASH_REMATCH[2] > 0 )); then
+            echo "::error::FOSSA analysis incomplete or its project summary is missing/invalid"
+            exit 1
+          fi
+
           fossa report attribution --format text > /tmp/THIRDPARTY
         env:
           FOSSA_API_KEY: ${{ secrets.FOSSA_API_KEY }}
@@ -42,8 +68,46 @@ jobs:
           name: THIRDPARTY
           path: /tmp/THIRDPARTY
       - name: run fossa test
+        id: fossa-test
+        shell: bash
         run: |
-          fossa test --debug
+          test_log="${RUNNER_TEMP}/fossa-test.log"
+          set -o pipefail
+          set +e
+          fossa test --debug 2>&1 | tee "$test_log"
+          fossa_exit_code=${PIPESTATUS[0]}
+          set -e
+
+          if [[ "$fossa_exit_code" -eq 0 ]]; then
+            if grep -Eq '\[ERROR\]|Relevant Errors' "$test_log"; then
+              echo "classification=execution_error" >> "$GITHUB_OUTPUT"
+              echo "::error::FOSSA reported a test execution error"
+              exit 1
+            fi
+            echo "classification=clean" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          normalized_log="${RUNNER_TEMP}/fossa-test.normalized.log"
+          sed -E 's/\x1B\[[0-9;]*m//g' "$test_log" > "$normalized_log"
+          finding_count=$(grep -cE '^[[:space:]]*⚑ ' "$normalized_log" || true)
+          reported_issue_count=$(sed -nE 's/.*The scan has revealed issues\. Number of issues found: ([0-9]+).*/\1/p' "$normalized_log" | tail -n 1)
+          expected_error="The scan has revealed issues. Number of issues found: ${reported_issue_count}"
+          error_messages=$(sed -nE 's/.*Error:[[:space:]]*(.*)/\1/p' "$normalized_log")
+          policy_error_count=$(printf '%s\n' "$error_messages" | grep -Fxc "$expected_error" || true)
+          unexpected_errors=$(printf '%s\n' "$error_messages" | grep -Fvx "$expected_error" || true)
+
+          if [[ "$fossa_exit_code" -eq 1 && "$finding_count" -gt 0 && \
+                "$finding_count" == "$reported_issue_count" && "$policy_error_count" -gt 0 && \
+                -z "$unexpected_errors" ]]; then
+            echo "classification=policy_findings" >> "$GITHUB_OUTPUT"
+            echo "::error::FOSSA reported ${finding_count} license/security policy finding(s)"
+            exit 1
+          fi
+
+          echo "classification=execution_error" >> "$GITHUB_OUTPUT"
+          echo "::error::FOSSA test execution failed or returned an unrecognized issue report (exit code ${fossa_exit_code})"
+          exit 1
         env:
           FOSSA_API_KEY: ${{ secrets.FOSSA_API_KEY }}
 
@@ -152,6 +216,7 @@ jobs:
           path: test-results
 
   publish:
+    if: ${{ always() && !cancelled() && needs.compliance-copyrights.result == 'success' && needs.pre-commit.result == 'success' && needs.semgrep.result == 'success' && needs.run-unit-tests.result == 'success' && needs.test-splunk.result == 'success' }}
     needs:
       - fossa-scan
       - compliance-copyrights
@@ -161,6 +226,24 @@ jobs:
       - test-splunk
     runs-on: ubuntu-22.04
     steps:
+      - name: validate FOSSA result
+        shell: bash
+        env:
+          FOSSA_CLASSIFICATION: ${{ needs.fossa-scan.outputs.classification }}
+        run: |
+          case "$FOSSA_CLASSIFICATION" in
+            clean|policy_findings)
+              exit 0
+              ;;
+            execution_error|"")
+              echo "::error::FOSSA analysis or test execution failed"
+              exit 1
+              ;;
+            *)
+              echo "::error::Unrecognized FOSSA result classification: ${FOSSA_CLASSIFICATION}"
+              exit 1
+              ;;
+          esac
       - uses: actions/checkout@v4
         with:
           submodules: false
