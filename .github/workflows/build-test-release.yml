@@ -169,7 +169,6 @@ jobs:
 
   test-splunk:
     runs-on: ubuntu-22.04
-    continue-on-error: true
     env:
       SPLUNK_HOME: /opt/splunk
     needs:
