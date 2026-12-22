@@ -15,6 +15,6 @@ repos:
         args: [--in-place, --wrap-summaries, "0", --wrap-descriptions, "0"]
         language_version: python3
 -   repo: https://github.com/PyCQA/flake8
-    rev: 5.0.4
+    rev: 7.3.0
     hooks:
     -   id: flake8

@@ -13,16 +13,83 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 #
+import json
+from io import BytesIO
+from types import SimpleNamespace
 from unittest import mock
 
-from solnlib import conf_manager
+import pytest
+from splunklib.binding import HTTPError
+
+from solnlib import conf_manager, utils
 from solnlib.soln_exceptions import (
     InvalidHostnameError,
     InvalidPortError,
     ConfManagerException,
     ConfStanzaNotExistException,
 )
-import pytest
+
+
+@pytest.mark.parametrize(
+    "failed_submits, status, succeeds",
+    [
+        pytest.param(4, 403, False, id="permission-denied"),
+        pytest.param(1, 503, True, id="transient-failure"),
+    ],
+)
+def test_update_preserves_encrypted_values_on_retry(
+    monkeypatch, failed_submits, status, succeeds
+):
+    account = "account"
+    expected_credentials = {
+        "access_token": "test-access-token",
+        "client_secret": "test-client-secret",
+    }
+    original = {**expected_credentials, "disabled": "0", "appName": "test_app"}
+    payload = original.copy()
+    encrypt_keys = list(expected_credentials)
+    expected_payload = dict.fromkeys(
+        encrypt_keys, conf_manager.ConfFile.ENCRYPTED_TOKEN
+    )
+    expected_payload["disabled"] = "0"
+
+    error = HTTPError(
+        SimpleNamespace(
+            status=status, reason="Test failure", body=BytesIO(), headers={}
+        )
+    )
+    stanza = mock.Mock(name="stanza")
+    stanza.name = account
+    stanza.content = expected_payload.copy()
+    stanza.submit.side_effect = [error] * failed_submits + [None]
+    config = mock.Mock()
+    config.list.return_value = [stanza]
+    credentials = mock.Mock()
+    monkeypatch.setattr(
+        conf_manager, "CredentialManager", mock.Mock(return_value=credentials)
+    )
+    monkeypatch.setattr(utils.time, "sleep", lambda _: None)
+    conf = conf_manager.ConfFile("test_conf", config, "test_session", "test_app")
+
+    if succeeds:
+        conf.update(account, payload, encrypt_keys)
+    else:
+        with pytest.raises(HTTPError) as raised:
+            conf.update(account, payload, encrypt_keys)
+        assert raised.value.status == status
+
+    attempts = failed_submits + int(succeeds)
+    assert payload == original
+    assert stanza.submit.call_args_list == [mock.call(expected_payload)] * attempts
+    assert [
+        (call.args[0], json.loads(call.args[1]))
+        for call in credentials.set_password.call_args_list
+    ] == [(account, expected_credentials)] * attempts
+
+    credentials.get_password.return_value = credentials.set_password.call_args.args[1]
+    reader = conf_manager.ConfFile("test_conf", config, "test_session", "test_app")
+    readback = reader.get(account)
+    assert {key: readback[key] for key in expected_credentials} == expected_credentials
 
 
 @mock.patch.object(conf_manager, "ConfManager")
