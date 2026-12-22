@@ -11,7 +11,7 @@ on:
     branches: [main, develop]
 
 env:
-  PYTHON_VERSION: "3.9"
+  PYTHON_VERSION: "3.13"
   POETRY_VERSION: "2.1.2"
 
 jobs:
@@ -139,7 +139,6 @@ jobs:
     strategy:
       matrix:
         python-version:
-          - "3.9"
           - "3.10"
           - "3.11"
           - "3.12"
