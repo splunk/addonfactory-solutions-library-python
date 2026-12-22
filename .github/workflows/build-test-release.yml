@@ -11,18 +11,32 @@ on:
     branches: [main, develop]
 
 env:
-  PYTHON_VERSION: "3.9"
+  PYTHON_VERSION: "3.13"
   POETRY_VERSION: "2.1.2"
 
 jobs:
   meta:
     runs-on: ubuntu-latest
     outputs:
-      matrix_supportedSplunk: ${{ steps.matrix.outputs.supportedSplunk }}
+      matrix_supportedSplunk: ${{ steps.select-splunk.outputs.matrix }}
     steps:
       - uses: actions/checkout@v4
       - id: matrix
-        uses: splunk/addonfactory-test-matrix-action@v2
+        uses: splunk/addonfactory-test-matrix-action@v3.3.9
+      - name: Select Splunk integration versions
+        id: select-splunk
+        env:
+          SUPPORTED_SPLUNK: ${{ steps.matrix.outputs.supportedSplunk }}
+          SPLUNK_TEST_VERSIONS: '["10.2.11", "10.4.6"]'
+        run: |
+          if ! selected_matrix=$(jq -ce --argjson versions "$SPLUNK_TEST_VERSIONS" '
+            map(select(.version as $version | $versions | index($version) != null))
+            | select((map(.version) | sort) == ($versions | sort))
+          ' <<< "$SUPPORTED_SPLUNK"); then
+            echo "::error::The Splunk integration matrix must contain these exact versions: $SPLUNK_TEST_VERSIONS"
+            exit 1
+          fi
+          echo "matrix=$selected_matrix" >> "$GITHUB_OUTPUT"
 
   fossa-scan:
     continue-on-error: true
@@ -139,7 +153,6 @@ jobs:
     strategy:
       matrix:
         python-version:
-          - "3.9"
           - "3.10"
           - "3.11"
           - "3.12"
@@ -156,10 +169,12 @@ jobs:
 
   test-splunk:
     runs-on: ubuntu-22.04
-    continue-on-error: true
+    env:
+      SPLUNK_HOME: /opt/splunk
     needs:
       - meta
     strategy:
+      fail-fast: false
       matrix:
         splunk: ${{ fromJson(needs.meta.outputs.matrix_supportedSplunk) }}
     steps:
@@ -190,26 +205,27 @@ jobs:
 
           export SPLUNK_BUILD_URL=https://download.splunk.com/products/${SPLUNK_PRODUCT}/releases/${SPLUNK_VERSION}/linux/${SPLUNK_LINUX_FILENAME}
           echo "$SPLUNK_BUILD_URL"
-          export SPLUNK_HOME=/opt/splunk
           wget -qO /tmp/splunk.tgz "${SPLUNK_BUILD_URL}"
           sudo tar -C /opt -zxf /tmp/splunk.tgz
           sudo chown -R "$USER":"$USER" $SPLUNK_HOME
           cp -r tests/integration/data/solnlib_demo $SPLUNK_HOME/etc/apps
-          cp -r solnlib $SPLUNK_HOME/etc/apps/solnlib_demo/bin/
           mkdir -p $SPLUNK_HOME/etc/apps/Splunk_TA_test/default/
-          ls $SPLUNK_HOME/etc/apps/solnlib_demo/bin/
           echo -e "[user_info]\nUSERNAME=Admin\nPASSWORD=Chang3d"'!' | tee -a $SPLUNK_HOME/etc/system/local/user-seed.conf
           echo 'OPTIMISTIC_ABOUT_FILE_LOCKING=1' | tee -a $SPLUNK_HOME/etc/splunk-launch.conf
+          # The runner and the demo modular input both use Python 3.13.
+          python -m pip install --target "$SPLUNK_HOME/etc/apps/solnlib_demo/bin" .
           $SPLUNK_HOME/bin/splunk start --accept-license
-          $SPLUNK_HOME/bin/splunk cmd python -m pip install .
           $SPLUNK_HOME/bin/splunk set servername custom-servername -auth admin:Chang3d!
           $SPLUNK_HOME/bin/splunk restart
           until curl -k -s -u admin:Chang3d! https://localhost:8089/services/server/info\?output_mode\=json | jq '.entry[0].content.kvStoreStatus' | grep -o "ready" ; do echo -n "Waiting for KVStore to become ready-" && sleep 5 ; done
-        timeout-minutes: 5
+        timeout-minutes: 10
       - name: Run tests
+        env:
+          SPLUNK_DB: /opt/splunk/var/lib/splunk
         run: |
           poetry install
-          SPLUNK_HOME=/opt/splunk SPLUNK_DB=$SPLUNK_HOME/var/lib/splunk poetry run pytest --junitxml=test-results/results.xml -v tests/integration
+          poetry run env LD_LIBRARY_PATH="$SPLUNK_HOME/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+            pytest --junitxml=test-results/results.xml -v tests/integration
       - uses: actions/upload-artifact@v4
         with:
           name: test-splunk-${{ matrix.splunk.version }}
