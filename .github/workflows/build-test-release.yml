@@ -27,7 +27,7 @@ jobs:
         id: select-splunk
         env:
           SUPPORTED_SPLUNK: ${{ steps.matrix.outputs.supportedSplunk }}
-          SPLUNK_TEST_VERSIONS: '["10.4.6", "10.6.2.5"]'
+          SPLUNK_TEST_VERSIONS: '["10.2.11", "10.4.6"]'
         run: |
           if ! selected_matrix=$(jq -ce --argjson versions "$SPLUNK_TEST_VERSIONS" '
             map(select(.version as $version | $versions | index($version) != null))
@@ -217,24 +217,8 @@ jobs:
           $SPLUNK_HOME/bin/splunk start --accept-license
           $SPLUNK_HOME/bin/splunk set servername custom-servername -auth admin:Chang3d!
           $SPLUNK_HOME/bin/splunk restart
+          until curl -k -s -u admin:Chang3d! https://localhost:8089/services/server/info\?output_mode\=json | jq '.entry[0].content.kvStoreStatus' | grep -o "ready" ; do echo -n "Waiting for KVStore to become ready-" && sleep 5 ; done
         timeout-minutes: 10
-      - name: Wait for Splunk KV Store
-        shell: bash
-        run: |
-          deadline=$((SECONDS + 300))
-          while (( SECONDS < deadline )); do
-            status=$(curl -kfsS --max-time 5 --user 'admin:Chang3d!' \
-              'https://localhost:8089/services/kvstore/status?output_mode=json' \
-              | jq -r '.entry[0].content.current.status // "missing"') || status=unavailable
-            printf 'KV Store status: %s\n' "$status"
-            if [[ "$status" == ready ]]; then
-              exit 0
-            fi
-            sleep 5
-          done
-          echo '::error::KV Store did not report ready within 5 minutes'
-          tail -n 40 "$SPLUNK_HOME"/var/log/splunk/{splunkd.log,mongod.log,kvstore-pdl*.log,postgres*.log} || true
-          exit 1
       - name: Run tests
         env:
           SPLUNK_DB: /opt/splunk/var/lib/splunk
